@@ -330,45 +330,253 @@ restore_interrupts_from_disabled(save);
 
 **原子性的基础由专用硬件锁提供，软件通过加锁和解锁保护共享资源。**
 
+
+# 四、第三类：通过独占访问监视器保证原子性和软件自旋锁
+
+**典型 CPU：Cortex-M3、M4、M7、M33、Cortex-A**
+
+ARM Cortex-M3、M4、M7、M33 等处理器提供了独占访问指令（Exclusive Access Instructions），可以利用硬件独占监视器实现原子读改写操作，并进一步构建软件自旋锁、互斥锁、信号量等同步机制。
+
+对于多核共享数据的软件自旋锁，主要需要解决以下三个问题。
+
+| 需求 | 英文 | 作用 | 典型硬件实现 |
+|---|---|---|---|
+| 原子性 | Atomicity | 保证只有一个 CPU 抢锁成功 | LDREX/STREX、CAS、AMO |
+| 获取语义 | Acquire | 保证临界区内的内存访问排在获取锁之后 | LDA、LDAEX、DMB |
+| 释放语义 | Release | 保证临界区内的内存访问排在释放锁之前 | STL、DMB |
+
+此外，软件还需要提供循环等待、锁状态管理以及必要的中断保护机制。
+
+```mermaid
+flowchart TD
+    A["软件自旋锁 Spinlock"]
+
+    A --> B["原子性 Atomicity"]
+    A --> C["获取语义 Acquire"]
+    A --> D["释放语义 Release"]
+    A --> E["循环等待 Spin"]
+
+    B --> F["LDREX / STREX"]
+    C --> G["LDAEX / DMB"]
+    D --> H["STL / DMB"]
+    E --> I["CMP / BNE"]
+
+    F --> J["硬件独占监视器"]
+    G --> K["硬件内存顺序保证"]
+    H --> K
+    I --> L["软件循环控制"]
+
+    style A fill:#dbeafe,color:#111
+    style B fill:#dcfce7,color:#111
+    style C fill:#fef3c7,color:#111
+    style D fill:#fef3c7,color:#111
+    style E fill:#ede9fe,color:#111
+```
+
 ---
 
-# 四、第三类：通过独占访问监视器保证原子性
+## 4.1 软件自旋锁需要解决的问题
 
-**典型 CPU：Cortex-M 3、M 4、M 7、M 33、Cortex-A**
+假设 CPU0 和 CPU1 同时访问共享 SRAM 中的数据。
 
-从 Cortex-M 3 开始，ARM Cortex-M 系列中的部分内核提供了独占访问指令。
+```c
+uint32_t count = 100;
+```
 
-## 4.1 独占访问指令
+两个 CPU 均执行以下操作。
+
+```c
+count++;
+```
+
+实际执行的汇编可能为：
+
+```asm
+LDR  R0, [R1]    ; 读取数据
+ADDS R0, #1      ; 修改数据
+STR  R0, [R1]    ; 写回数据
+```
+
+由于整个过程包含读取、修改、写回三个步骤，因此可能发生竞争。
+
+### 4.1.1 原子性问题
+
+| 时刻 | CPU0 | CPU1 | SRAM count |
+|---|---|---|---:|
+| T1 | LDR → 100 | | 100 |
+| T2 | | LDR → 100 | 100 |
+| T3 | ADD → 101 | | 100 |
+| T4 | | ADD → 101 | 100 |
+| T5 | STR → 101 | | 101 |
+| T6 | | STR → 101 | 101 |
+
+期望结果为 102，实际可能得到 101。
+
+如果通过普通变量实现锁，同样会出现问题。
+
+```c
+while (lock != 0)
+{
+}
+
+lock = 1;
+```
+
+两个 CPU 可能同时读取到 `lock = 0`，然后分别执行 `lock = 1`，导致两个 CPU 同时进入临界区。
+
+因此，锁的检查和占用过程必须具备原子性。
+
+### 4.1.2 获取语义问题
+
+假设 CPU1 执行以下操作。
+
+```c
+获取锁();
+
+读取共享数据();
+```
+
+如果缺少正确的内存顺序约束，在允许访问重排的系统中，读取共享数据的操作可能被提前观察到，导致读取到旧数据。
+
+因此，获取锁需要具备 Acquire 语义。
+
+### 4.1.3 释放语义问题
+
+假设 CPU0 执行以下操作。
+
+```c
+修改共享数据();
+
+释放锁();
+```
+
+如果缺少正确的内存顺序约束，其他 CPU 可能先观察到锁被释放，随后才观察到共享数据的更新。
+
+因此，释放锁需要具备 Release 语义。
+
+### 4.1.4 三个问题之间的关系
+
+| 缺少的机制 | 可能出现的问题 |
+|---|---|
+| 原子性 | 两个 CPU 同时获得同一把锁 |
+| Acquire | 获取锁后可能读取到旧数据 |
+| Release | 其他 CPU 可能提前观察到锁释放 |
+
+完整的软件自旋锁需要同时满足这三个条件。
+
+---
+
+## 4.2 原子性实现：独占访问指令
+
+### 4.2.1 ARM 独占访问指令
 
 | 指令 | 英文 | 作用 |
 |---|---|---|
 | LDR | Load Register | 普通读取 |
 | STR | Store Register | 普通写入 |
 | LDREX | Load Register Exclusive | 独占读取，建立独占访问标记 |
-| STREX | Store Register Exclusive | 尝试独占写入 |
+| STREX | Store Register Exclusive | 检查独占访问状态，尝试独占写入 |
 | CLREX | Clear Exclusive | 清除本核独占访问标记 |
 
-使用独占访问指令实现原子加一。
+LDREX 和 STREX 是 ARM 实现原子读改写操作的基础指令。
+
+其核心思想为：
+
+- LDREX 读取内存数据，同时建立独占访问标记。
+- 其他 CPU 仍然可以访问该内存区域。
+- 如果其他 CPU 修改了对应的监控区域，独占标记可能失效。
+- STREX 检查独占访问状态，决定是否允许写入。
+- 写入失败时，软件重新执行读取、修改和写回操作。
+
+### 4.2.2 LDREX 指令
 
 ```asm
-retry:
-    LDREX R0, [R1]
-    ADDS  R0, #1
-    STREX R2, R0, [R1]
-    CMP   R2, #0
-    BNE   retry
+LDREX R0, [R1]
+```
+
+该指令完成两个操作。
+
+1. 从 R1 指向的内存地址读取数据到 R0。
+2. 通过独占监视器建立独占访问标记。
+
+等效逻辑如下。
+
+```c
+R0 = *(uint32_t *)R1;
+
+建立独占访问标记(R1);
+```
+
+假设初始状态：
+
+```c
+R1 = 0x20000000;
+count = 100;
+```
+
+执行后的状态：
+
+| 硬件位置 | 执行前 | 执行后 |
+|---|---|---|
+| R0 | 未知 | 100 |
+| R1 | 0x20000000 | 0x20000000 |
+| SRAM | 100 | 100 |
+| 独占访问标记 | ⚪ 无效 | 🟢 有效 |
+
+注意，LDREX 不会锁住内存地址，其他 CPU 仍然可以正常读取和写入该地址。
+
+### 4.2.3 STREX 指令
+
+```asm
+STREX R2, R0, [R1]
+```
+
+三个操作数的含义如下。
+
+| 操作数 | 作用 |
+|---|---|
+| R2 | 保存独占写入的返回结果 |
+| R0 | 准备写入的数据 |
+| [R 1] | 准备写入的内存地址 |
+
+与普通 STR 对比：
+
+```asm
+STR   R0, [R1]       ; 普通写入
+STREX R2, R0, [R1]   ; 尝试独占写入
 ```
 
 其中 STREX 比普通 STR 多了一个返回结果寄存器。
 
-| R 2 返回值 | 写入结果 | SRAM 是否更新 |
+| R2 返回值 | 写入结果 | SRAM 是否更新 |
 |---|---|---|
 | 0 | 🟢 成功 | 是 |
 | 1 | 🔴 失败 | 否 |
 
 这里假设访问的是正确配置且支持独占访问的内存区域。
 
-## 4.2 硬件结构
+硬件内部逻辑可以简化为以下伪代码。
+
+```c
+if (独占访问状态有效)
+{
+    *(uint32_t *)R1 = R0;
+
+    R2 = 0;
+}
+else
+{
+    R2 = 1;
+}
+```
+
+其中，独占状态检查与决定是否写入由硬件不可分割地完成。
+
+---
+
+## 4.3 原子性实现：独占访问监视器
+
+### 4.3.1 硬件结构
 
 独占访问机制涉及两种监视器。
 
@@ -376,6 +584,8 @@ retry:
 |---|---|---|---|
 | 本地独占监视器 | Local Exclusive Monitor | CPU 内核内部 | 记录本核独占访问状态 |
 | 全局独占监视器 | Global Exclusive Monitor | SoC 总线或一致性系统 | 检测多个处理单元之间的访问冲突 |
+
+以 RP2350 的双核 Cortex-M33 系统为例，其逻辑结构可以简化为：
 
 ```mermaid
 flowchart TD
@@ -394,7 +604,17 @@ flowchart TD
 
 两个 CPU 可以同时读取数据，写入时由硬件判断是否发生竞争。
 
-## 4.3 两个 CPU 同时执行原子加法
+需要注意，CPU 内核支持 LDREX/STREX，并不代表整个 SoC 一定支持跨核独占访问。
+
+还需要确认：
+
+- 系统是否实现全局独占监视器或等效机制。
+- 目标内存是否支持独占访问。
+- 目标内存是否正确配置为共享内存。
+- Cache 是否具有必要的一致性支持。
+- DMA 是否参与独占访问监控。
+
+### 4.3.2 两个 CPU 同时执行原子加法
 
 假设共享变量：
 
@@ -402,37 +622,33 @@ flowchart TD
 uint32_t count = 100;
 ```
 
-存储地址为：
+存储地址为 `0x20000000`。
 
-```c
-0x20000000
-```
-
-CPU 0 和 CPU 1 分别执行：
+CPU0 和 CPU1 分别执行以下代码。
 
 ```asm
 retry:
-    LDREX R0, [R1]      ; 独占读取：读取内存数据，同时由硬件独占监视器建立访问标记，其他 CPU 仍然可以访问该地址。
-    ADDS  R0, #1        ; 加1
-    STREX R2, R0, [R1]  ; 独占写入：检查独占标记是否有效。如果有效，则向R1指向的地址写入R0的数据并返回 0到R2；如果失效，则取消写入并返回 1到R2。
+    LDREX R0, [R1]      ; 独占读取并建立标记
+    ADDS  R0, #1        ; CPU内部执行加1
+    STREX R2, R0, [R1]  ; 尝试独占写入
     CMP   R2, #0        ; 判断是否成功
     BNE   retry         ; 失败则重新执行
 ```
 
 完整的逻辑执行时序如下。
 
-| 时刻 | CPU 0 | CPU 1 | CPU 0 全局标记 | CPU 1 全局标记 | SRAM |
+| 时刻 | CPU0 | CPU1 | CPU0 全局标记 | CPU1 全局标记 | SRAM |
 |---|---|---|---|---|---:|
-| T 0 | | | ⚪ | ⚪ | 100 |
-| T 1 | LDREX → 100 | | 🟢 | ⚪ | 100 |
-| T 2 | | LDREX → 100 | 🟢 | 🟢 | 100 |
-| T 3 | ADD → 101 | ADD → 101 | 🟢 | 🟢 | 100 |
-| T 4 | STREX 成功 | | ⚪ | 🔴 | 101 |
-| T 5 | | STREX 失败 | ⚪ | ⚪ | 101 |
-| T 6 | | BNE retry | ⚪ | ⚪ | 101 |
-| T 7 | | LDREX → 101 | ⚪ | 🟢 | 101 |
-| T 8 | | ADD → 102 | ⚪ | 🟢 | 101 |
-| T 9 | | STREX 成功 | ⚪ | ⚪ | 102 |
+| T0 | | | ⚪ | ⚪ | 100 |
+| T1 | LDREX → 100 | | 🟢 | ⚪ | 100 |
+| T2 | | LDREX → 100 | 🟢 | 🟢 | 100 |
+| T3 | ADD → 101 | ADD → 101 | 🟢 | 🟢 | 100 |
+| T4 | STREX 成功 | | ⚪ | 🔴 | 101 |
+| T5 | | STREX 失败 | ⚪ | ⚪ | 101 |
+| T6 | | BNE retry | ⚪ | ⚪ | 101 |
+| T7 | | LDREX → 101 | ⚪ | 🟢 | 101 |
+| T8 | | ADD → 102 | ⚪ | 🟢 | 101 |
+| T9 | | STREX 成功 | ⚪ | ⚪ | 102 |
 
 最终结果：
 
@@ -442,7 +658,7 @@ count = 102;
 
 以上时序按照逻辑执行顺序表示，不代表每条指令实际占用一个时钟周期。
 
-## 4.4 独占写入的硬件判断过程
+### 4.3.3 独占写入的硬件判断过程
 
 ```mermaid
 flowchart TD
@@ -450,7 +666,7 @@ flowchart TD
     B --> C["建立独占访问标记"]
     C --> D["CPU 内部执行计算"]
     D --> E["执行 STREX"]
-    E --> F{"独占访问标记是否仍然有效"}
+    E --> F{"独占访问状态是否仍然有效"}
     F -->|有效| G["允许写入 SRAM"]
     F -->|失效| H["取消写入 SRAM"]
     G --> I["返回 0"]
@@ -465,31 +681,35 @@ flowchart TD
     style K fill:#dcfce7,color:#111
 ```
 
-CPU 0 和 CPU 1 在执行 LDREX 后，可以同时拥有有效的独占访问标记。
+CPU0 和 CPU1 在执行 LDREX 后，可以同时拥有有效的独占访问标记。
 
 当其中一个 CPU 成功修改对应内存区域时，另一个 CPU 的全局独占访问标记会失效。
 
-失效的 CPU 执行 STREX 时，由硬件取消写入，并要求软件重新尝试。
+失效的 CPU 执行 STREX 时，由硬件取消写入，软件根据返回结果决定是否重新尝试。
 
 整个过程无需一直锁住系统总线。
 
-## 4.5 独占监控粒度
+### 4.3.4 独占监控粒度
 
-以 RP 2350 为例，其全局独占监控粒度为 16 字节。
+独占监视器监控的是一定范围的内存地址区域。
+
+这个范围称为 Reservation Granule，独占监控粒度。
+
+以 RP2350 为例，其全局独占监控粒度为 16 字节。
 
 假设 SRAM 中存在以下变量。
 
 | 地址 | 变量 | 大小 | 所属监控区域 |
 |---|---|---:|---|
-| 0 x 20000000 | A | 4 Byte | 区域 0 |
-| 0 x 20000004 | B | 4 Byte | 区域 0 |
-| 0 x 20000008 | C | 4 Byte | 区域 0 |
-| 0 x 2000000 C | D | 4 Byte | 区域 0 |
-| 0 x 20000010 | E | 4 Byte | 区域 1 |
+| 0x20000000 | A | 4 Byte | 区域 0 |
+| 0x20000004 | B | 4 Byte | 区域 0 |
+| 0x20000008 | C | 4 Byte | 区域 0 |
+| 0x2000000C | D | 4 Byte | 区域 0 |
+| 0x20000010 | E | 4 Byte | 区域 1 |
 
-如果 CPU 0 正在对 A 执行独占访问，CPU 1 的操作可能产生以下影响。
+如果 CPU0 正在对 A 执行独占访问，CPU1 的操作可能产生以下影响。
 
-| CPU 0 操作 | CPU 1 操作 | CPU 0 随后的 STREX |
+| CPU0 操作 | CPU1 操作 | CPU0 随后的 STREX |
 |---|---|---|
 | LDREX A | LDR A | 🟢 可以成功 |
 | LDREX A | LDREX A | 🟢 可以成功 |
@@ -504,75 +724,948 @@ CPU 0 和 CPU 1 在执行 LDREX 后，可以同时拥有有效的独占访问标
 
 因此，两个 CPU 即使操作不同变量，只要变量位于同一个独占监控区域，也可能导致独占写入失败。
 
-这种情况可能增加重试次数，影响性能。
+这种情况会增加重试次数，影响性能。
+
+对于频繁发生竞争的独立锁变量，可以根据实际芯片的独占监控粒度合理安排地址和对齐方式。
 
 不同 CPU 和 SoC 的独占监控粒度可能不同。
 
-## 4.6 发生中断时的处理
+### 4.3.5 发生中断时的处理
 
-对于 Cortex-M 33，异常发生时会清除本核的独占访问标记。
+对于 Cortex-M33，异常发生时会清除本核的独占访问标记。
 
 | 时刻 | 主程序 | 中断程序 | 本地独占标记 |
 |---|---|---|---|
-| T 1 | LDREX | | 🟢 有效 |
-| T 2 | ADD | | 🟢 有效 |
-| T 3 | 被中断 | 进入中断 | 🔴 清除 |
-| T 4 | | 执行 ISR | ⚪ 无效 |
-| T 5 | | 中断返回 | ⚪ 无效 |
-| T 6 | STREX 失败 | | ⚪ 无效 |
-| T 7 | 重新执行 LDREX | | 🟢 有效 |
+| T1 | LDREX | | 🟢 有效 |
+| T2 | ADD | | 🟢 有效 |
+| T3 | 被中断 | 进入中断 | 🔴 清除 |
+| T4 | | 执行 ISR | ⚪ 无效 |
+| T5 | | 中断返回 | ⚪ 无效 |
+| T6 | STREX 失败 | | ⚪ 无效 |
+| T7 | 重新执行 LDREX | | 🟢 有效 |
 
 即使中断服务函数没有修改这个变量，STREX 也可能失败。
 
-因此必须检查 STREX 的返回值，并设计重试机制。
+因此，使用独占访问指令时必须检查 STREX 的返回值。
 
-## 4.7 Pico SDK 实际源码
+### 4.3.6 独占访问机制的能力范围
 
-RP 2350 Cortex-M 33 的软件自旋锁使用独占访问机制实现。
+| 功能 | LDREX + STREX 是否能够保证 |
+|---|---|
+| 单个变量的原子读改写 | ✅ |
+| 检测其他 CPU 的冲突写入 | ✅，需要系统支持 |
+| 检测 DMA 的冲突写入 | 取决于 SoC 实现 |
+| 防止本核中断发生 | ❌ |
+| 阻止其他 CPU 读取变量 | ❌ |
+| 阻止其他 CPU 普通写入 | ❌ |
+| 自动保护整个临界区 | ❌ |
+| 保证其他共享数据的访问顺序 | ❌ |
+| 自动实现 Acquire/Release 语义 | ❌ |
+
+因此，普通 LDREX/STREX 可以解决原子性问题。如果需要进一步实现软件自旋锁，还需要考虑内存访问顺序。
+
+---
+
+## 4.4 有序性实现：Acquire 获取语义
+
+### 4.4.1 为什么获取锁需要 Acquire
+
+假设 CPU0 已经更新共享数据并正确释放锁。
+
+CPU1 执行：
+
+```c
+获取锁();
+
+result = data;
+```
+
+程序期望 CPU1 获得锁之后，能够读取到 CPU0 在释放锁之前更新的数据。
+
+Acquire 语义保证获取操作之后的内存访问，在观察顺序上位于获取操作之后。
+
+```mermaid
+flowchart TD
+    A["获取锁成功"]
+    A --> B["Acquire 获取语义"]
+    B --> C["读取共享数据"]
+    B --> D["修改共享数据"]
+
+    style A fill:#dbeafe,color:#111
+    style B fill:#fef3c7,color:#111
+    style C fill:#dcfce7,color:#111
+    style D fill:#dcfce7,color:#111
+```
+
+### 4.4.2 LDR 和 LDA 的区别
+
+LDR 是普通读取指令，LDA 是带有 Acquire 语义的读取指令。
+
+| 对比项目 | LDR | LDA |
+|---|---|---|
+| 英文 | Load Register | Load Acquire |
+| 中文 | 普通读取 | 获取读取 |
+| 从内存读取数据 | ✅ | ✅ |
+| 约束后续内存访问顺序 | ❌ | ✅ |
+| 建立独占访问标记 | ❌ | ❌ |
+| 具备 Acquire 语义 | ❌ | ✅ |
+| Cortex-M0/M0+ 支持 | ✅ | ❌ |
+| Cortex-M3/M4/M7 支持 | ✅ | ❌ |
+| Cortex-M33 支持 | ✅ | ✅ |
+
+普通读取：
+
+```asm
+LDR R0, [R1]    ; 读取Flag
+LDR R2, [R3]    ; 读取Data
+```
+
+带 Acquire 语义的读取：
+
+```asm
+LDA R0, [R1]    ; 读取Flag，具备Acquire语义
+LDR R2, [R3]    ; 读取Data
+```
+
+LDA 对后续内存访问施加顺序约束。
+
+### 4.4.3 使用 DMB 实现 Acquire 语义
+
+对于没有 LDA 指令的 Cortex-M3、M4、M7，可以通过 DMB 实现所需的获取排序。
+
+传统实现：
+
+```asm
+LDR R0, [R1]
+DMB
+LDR R2, [R3]
+```
+
+Armv8-M 实现：
+
+```asm
+LDA R0, [R1]
+LDR R2, [R3]
+```
+
+两种实现都可以满足这里的获取排序需求。
+
+| 对比项目 | LDR + DMB | LDA |
+|---|---|---|
+| 指令数量 | 2 条 | 1 条 |
+| 保证当前读取排在后续访问之前 | ✅ | ✅ |
+| 约束屏障前所有相关访问与屏障后的访问 | ✅ | ❌ |
+| 排序范围 | 完整数据内存屏障 | Acquire 方向性约束 |
+
+### 4.4.4 ARM 读取指令分类
+
+| 指令 | 读取数据 | Acquire 语义 | 独占监控 | 数据宽度 |
+|---|---|---|---|---|
+| LDR | ✅ | ❌ | ❌ | 32 bit |
+| LDRB | ✅ | ❌ | ❌ | 8 bit |
+| LDA | ✅ | ✅ | ❌ | 32 bit |
+| LDAB | ✅ | ✅ | ❌ | 8 bit |
+| LDREX | ✅ | ❌ | ✅ | 32 bit |
+| LDREXB | ✅ | ❌ | ✅ | 8 bit |
+| LDAEX | ✅ | ✅ | ✅ | 32 bit |
+| LDAEXB | ✅ | ✅ | ✅ | 8 bit |
+
+以 LDAEXB 为例，可以将指令名称拆开理解。
+
+| 字段 | 英文 | 含义 |
+|---|---|---|
+| LD | Load | 读取 |
+| A | Acquire | 获取语义 |
+| EX | Exclusive | 独占访问 |
+| B | Byte | 字节访问 |
+
+因此，LDAEXB 同时具备三个功能。
+
+- 读取一个字节的数据。
+- 建立独占访问标记。
+- 提供 Acquire 内存顺序保证。
+
+---
+
+## 4.5 有序性实现：Release 释放语义
+
+### 4.5.1 为什么释放锁需要 Release
+
+假设 CPU0 执行以下代码。
+
+```c
+data = 100;
+
+lock = 0;
+```
+
+其中：
+
+- data 是临界区内需要更新的共享数据。
+- lock = 0 表示释放锁。
+
+程序期望其他 CPU 获得锁之后，能够读取到最新的 data。
+
+如果没有正确的内存顺序保证，在允许重排序的系统中可能出现以下情况。
+
+| 时刻 | CPU0 | CPU1 | 可观察的 data | 可观察的 lock |
+|---|---|---|---:|---:|
+| T1 | 修改 data | 等待锁 | 0 | 1 |
+| T2 | 释放锁先被观察到 | | 0 | 0 |
+| T3 | | 获取锁 | 0 | 1 |
+| T4 | | 🔴 读取旧数据 | 0 | 1 |
+| T5 | 数据更新可见 | | 100 | 1 |
+
+Release 语义保证释放锁之前的内存访问，在观察顺序上位于释放操作之前。
+
+```mermaid
+flowchart TD
+    A["修改共享数据"]
+    B["读取共享数据"]
+    A --> C["Release 释放语义"]
+    B --> C
+    C --> D["释放锁"]
+    D --> E["其他 CPU 可以获取锁"]
+
+    style A fill:#dcfce7,color:#111
+    style B fill:#dcfce7,color:#111
+    style C fill:#fef3c7,color:#111
+    style D fill:#dbeafe,color:#111
+```
+
+### 4.5.2 STR 和 STL 的区别
+
+| 对比项目 | STR | STL |
+|---|---|---|
+| 英文 | Store Register | Store Release |
+| 中文 | 普通写入 | 释放写入 |
+| 写入内存 | ✅ | ✅ |
+| 约束之前的内存访问顺序 | ❌ | ✅ |
+| 检查独占访问标记 | ❌ | ❌ |
+| 具备 Release 语义 | ❌ | ✅ |
+| Cortex-M3/M4/M7 支持 | ✅ | ❌ |
+| Cortex-M33 支持 | ✅ | ✅ |
+
+普通写入：
+
+```asm
+STR R0, [R1]    ; 修改共享数据
+STR R2, [R3]    ; 释放锁
+```
+
+带 Release 语义的写入：
+
+```asm
+STR R0, [R1]    ; 修改共享数据
+STL R2, [R3]    ; 释放锁，具备Release语义
+```
+
+### 4.5.3 使用 DMB 实现 Release 语义
+
+传统实现：
+
+```asm
+STR R0, [R1]    ; 修改共享数据
+DMB
+STR R2, [R3]    ; 释放锁
+```
+
+Armv8-M 实现：
+
+```asm
+STR R0, [R1]    ; 修改共享数据
+STL R2, [R3]    ; 释放锁
+```
+
+两种实现都可以满足这里的释放排序需求。
+
+### 4.5.4 ARM 写入指令分类
+
+| 指令 | 写入数据 | Release 语义 | 独占写入 | 数据宽度 |
+|---|---|---|---|---|
+| STR | ✅ | ❌ | ❌ | 32 bit |
+| STRB | ✅ | ❌ | ❌ | 8 bit |
+| STL | ✅ | ✅ | ❌ | 32 bit |
+| STLB | ✅ | ✅ | ❌ | 8 bit |
+| STREX | ✅ | ❌ | ✅ | 32 bit |
+| STREXB | ✅ | ❌ | ✅ | 8 bit |
+| STLEX | ✅ | ✅ | ✅ | 32 bit |
+| STLEXB | ✅ | ✅ | ✅ | 8 bit |
+
+### 4.5.5 Acquire 和 Release 的配合关系
+
+| 对比项目 | Acquire | Release |
+|---|---|---|
+| 中文 | 获取语义 | 释放语义 |
+| 主要使用场景 | 获取锁 | 释放锁 |
+| 约束对象 | 操作之后的内存访问 | 操作之前的内存访问 |
+| ARM 典型指令 | LDA、LDAEX | STL、STLEX |
+| DMB 实现位置 | 获取锁之后 | 释放锁之前 |
+
+完整的同步关系如下。
+
+```mermaid
+flowchart TD
+    A["CPU0 获取锁"] --> B["Acquire"]
+    B --> C["CPU0 修改共享数据"]
+    C --> D["Release"]
+    D --> E["CPU0 释放锁"]
+    E --> F["CPU1 获取同一把锁"]
+    F --> G["Acquire"]
+    G --> H["CPU1 读取更新后的共享数据"]
+    H --> I["Release"]
+    I --> J["CPU1 释放锁"]
+
+    style A fill:#dbeafe,color:#111
+    style B fill:#fef3c7,color:#111
+    style C fill:#dcfce7,color:#111
+    style D fill:#fef3c7,color:#111
+    style E fill:#dbeafe,color:#111
+    style F fill:#dbeafe,color:#111
+    style G fill:#fef3c7,color:#111
+    style H fill:#dcfce7,color:#111
+    style I fill:#fef3c7,color:#111
+    style J fill:#dbeafe,color:#111
+```
+
+当 CPU1 成功获取 CPU0 释放的同一把锁时，通过 Release/Acquire 同步关系，可以保证 CPU1 正确观察到 CPU0 在临界区内完成的数据更新。
+
+---
+
+## 4.6 软件自旋锁的完整实现
+
+软件自旋锁（Software Spinlock）是一种通过软件管理锁变量，并利用硬件原子访问机制实现互斥的同步方式。
+
+### 4.6.1 软件自旋锁的组成
+
+假设 SRAM 中定义一个锁变量。
+
+```c
+uint32_t lock = 0;
+```
+
+| 锁变量值 | 含义 |
+|---|---|
+| 0 | 空闲，可以申请 |
+| 1 | 已占用，需要等待 |
+
+软件自旋锁的完整实现包括以下几个部分。
+
+| 组成部分 | 实现方式 | 作用 |
+|---|---|---|
+| 锁变量 | SRAM 中的变量 | 保存锁状态 |
+| 原子抢锁 | LDREX + STREX | 保证只有一个 CPU 抢锁成功 |
+| 循环等待 | CMP + BNE | 获取失败时不断重试 |
+| Acquire | DMB 或 LDAEX | 保证临界区入口的内存顺序 |
+| Release | DMB 或 STL | 保证临界区出口的内存顺序 |
+| 释放锁 | 将锁变量写为 0 | 允许其他 CPU 获取锁 |
+
+### 4.6.2 Cortex-M3/M4/M7 的软件自旋锁实现
+
+假设：
+
+- R2 保存锁变量的地址。
+- 锁变量为 32 位自然对齐变量。
+- 锁变量位于支持跨核独占访问的共享内存中。
+
+#### 获取锁
+
+```asm
+retry:
+    LDREX R1, [R2]      ; 独占读取锁变量
+    CMP   R1, #0        ; 判断锁是否空闲
+    BNE   retry         ; 已占用，重新读取
+
+    MOVS  R0, #1        ; 准备将锁设置为1
+    STREX R1, R0, [R2]  ; 尝试独占写入
+    CMP   R1, #0        ; 判断写入是否成功
+    BNE   retry         ; 抢锁失败，重新尝试
+
+    DMB                 ; Acquire屏障
+```
+
+#### 临界区
+
+```asm
+    ; 访问受保护的共享数据
+    ; 执行需要互斥保护的操作
+```
+
+#### 释放锁
+
+```asm
+    MOVS R0, #0         ; 准备释放锁
+    DMB                 ; Release屏障
+    STR  R0, [R2]       ; 将锁变量设置为0
+```
+
+这里假设进入解锁代码时 R2 仍然指向锁变量。
+
+| 需求 | 对应实现 |
+|---|---|
+| 原子性 | LDREX + STREX |
+| 自旋等待 | CMP + BNE |
+| Acquire | 加锁成功之后的 DMB |
+| Release | 解锁之前的 DMB |
+| 释放锁 | STR |
+
+### 4.6.3 Cortex-M33 的软件自旋锁实现
+
+Cortex-M33 支持带有 Acquire/Release 语义的访问指令。
+
+因此可以通过以下方式实现。
+
+#### 获取锁
+
+```asm
+retry:
+    LDAEXB R1, [R2]     ; 独占读取 + Acquire
+    MOVS   R0, #1       ; 准备锁定
+    CMP    R1, #0
+    BNE    retry
+
+    STREXB R1, R0, [R2] ; 尝试独占写入
+    CMP    R1, #0
+    BNE    retry
+```
+
+#### 临界区
+
+```asm
+    ; 访问受保护的共享数据
+```
+
+#### 释放锁
+
+```asm
+    MOVS R0, #0
+    STLB R0, [R2]       ; 写入0 + Release
+```
+
+其中：
+
+| 需求 | 对应实现 |
+|---|---|
+| 原子性 | LDAEXB + STREXB |
+| 自旋等待 | CMP + BNE |
+| Acquire | LDAEXB |
+| Release | STLB |
+| 释放锁 | STLB |
+
+以上是最小化的汇编原理示例。实际 C/C++ 实现还需要正确约束编译器的内存访问重排。
+
+### 4.6.4 为什么需要两次 CMP 和 BNE
+
+软件自旋锁的抢锁过程包含两次不同的判断。
+
+第一次判断：
+
+```asm
+LDAEXB R1, [R2]
+MOVS   R0, #1
+CMP    R1, #0
+BNE    retry
+```
+
+| R1 | 锁状态 | 后续操作 |
+|---|---|---|
+| 0 | 空闲 | 继续尝试抢锁 |
+| 1 | 已占用 | 返回开头等待 |
+
+第二次判断：
+
+```asm
+STREXB R1, R0, [R2]
+CMP    R1, #0
+BNE    retry
+```
+
+| R1 | 写入状态 | 后续操作 |
+|---|---|---|
+| 0 | 🟢 独占写入成功 | 获得锁 |
+| 1 | 🔴 独占写入失败 | 重新抢锁 |
+
+第一次判断锁是否空闲，第二次判断自己是否成功占用了锁。
+
+### 4.6.5 软件自旋锁完整执行流程
+
+```mermaid
+flowchart TD
+    A["申请锁"] --> B["独占读取锁变量"]
+    B --> C{"锁变量是否为 0"}
+
+    C -->|否| B
+    C -->|是| D["尝试独占写入 1"]
+
+    D --> E{"独占写入是否成功"}
+    E -->|否| B
+    E -->|是| F["获得锁并满足 Acquire 语义"]
+
+    F --> G["进入临界区"]
+    G --> H["访问共享数据"]
+    H --> I["满足 Release 语义"]
+    I --> J["将锁变量写为 0"]
+    J --> K["释放锁完成"]
+
+    style B fill:#dbeafe,color:#111
+    style C fill:#fef3c7,color:#111
+    style D fill:#ede9fe,color:#111
+    style E fill:#fef3c7,color:#111
+    style F fill:#dcfce7,color:#111
+    style G fill:#dcfce7,color:#111
+    style H fill:#dcfce7,color:#111
+    style I fill:#fef3c7,color:#111
+    style J fill:#dbeafe,color:#111
+```
+
+### 4.6.6 两个 CPU 同时抢锁的时序
+
+假设初始状态：
+
+```c
+lock  = 0;
+count = 100;
+```
+
+两个 CPU 同时申请同一把软件自旋锁。
+
+| 时刻 | CPU0 | CPU1 | lock | count |
+|---|---|---|---:|---:|
+| T1 | LDAEXB → 0 | LDAEXB → 0 | 0 | 100 |
+| T2 | 判断锁空闲 | 判断锁空闲 | 0 | 100 |
+| T3 | STREXB 成功 | 独占标记失效 | 1 | 100 |
+| T4 | 获得锁 | STREXB 失败 | 1 | 100 |
+| T5 | 进入临界区 | 重新读取锁变量 | 1 | 100 |
+| T6 | count++ | 等待 | 1 | 101 |
+| T7 | STLB 释放锁 | 等待 | 0 | 101 |
+| T8 | | LDAEXB → 0 | 0 | 101 |
+| T9 | | STREXB 成功 | 1 | 101 |
+| T10 | | 进入临界区 | 1 | 101 |
+| T11 | | count++ | 1 | 102 |
+| T12 | | STLB 释放锁 | 0 | 102 |
+
+最终结果：
+
+```c
+lock  = 0;
+count = 102;
+```
+
+这里需要特别注意，独占访问监视器只需要保护抢锁过程。
+
+当 CPU0 成功将锁变量设置为 1 后，本次独占访问标记即可清除。
+
+在整个临界区执行期间，软件通过锁变量的值维持互斥关系，无需持续保持独占访问标记。
+
+### 4.6.7 不同 CPU 的软件自旋锁实现方式
+
+| CPU 架构 | 原子性实现 | Acquire 语义 | Release 语义 |
+|---|---|---|---|
+| Cortex-M3/M4/M7 | LDREX + STREX | 加锁后 DMB | 解锁前 DMB |
+| Cortex-M33 | LDAEX + STREX | LDAEX | STL |
+| ARMv8-A AArch64 | LDAXR + STXR | LDAXR | STLR |
+| ARMv8-A LSE | CAS、SWP 等 | 带 Acquire 的原子指令 | STLR 等 |
+| RISC-V A 扩展 | LR/SC、AMO | `.aq` | `.rl` |
+| x86-64 | LOCK CMPXCHG、XCHG | 锁定指令及架构内存模型 | 普通对齐 Store 配合编译器约束 |
+
+不同 CPU 的指令实现有所区别，但需要满足的同步条件基本一致。
+
+---
+
+## 4.7 Pico SDK 中的软件自旋锁实际实现
+
+### 4.7.1 为什么 RP2350 使用软件自旋锁
+
+RP2040 和 RP2350 均提供 SIO 硬件自旋锁。
+
+但是 RP2350 A2 存在 RP2350-E2 硬件勘误，写入部分新增的 SIO 寄存器可能导致硬件自旋锁被意外释放。
+
+因此 Pico SDK 2.1.1 在 RP2350 上默认采用软件自旋锁，规避该硬件问题。
 
 源码：
 
-[Pico SDK spin_lock.h 第112～131行](https://github.com/raspberrypi/pico-sdk/blob/2.1.1/src/rp2_common/hardware_sync_spin_lock/include/hardware/sync/spin_lock.h#L112-L131)
+[Pico SDK spin_lock. h 第 13～18 行](https://github.com/raspberrypi/pico-sdk/blob/2.1.1/src/rp2_common/hardware_sync_spin_lock/include/hardware/sync/spin_lock.h#L13-L18)
 
-简化后的汇编逻辑如下。
+```c
+#ifndef PICO_USE_SW_SPIN_LOCKS
+#if PICO_RP2350
+#define PICO_USE_SW_SPIN_LOCKS 1
+#endif
+#endif
+```
+
+| 芯片 | PICO_USE_SW_SPIN_LOCKS | 默认实现 |
+|---|---|---|
+| RP2040 | 0（默认未定义） | SIO 硬件自旋锁 |
+| RP2350 | 1 | 软件自旋锁 |
+
+### 4.7.2 软件锁变量的存储位置
+
+源码：
+
+[Pico SDK spin_lock. h 第 82～98 行](https://github.com/raspberrypi/pico-sdk/blob/2.1.1/src/rp2_common/hardware_sync_spin_lock/include/hardware/sync/spin_lock.h#L82-L98)
+
+简化后如下。
+
+```c
+typedef volatile uint8_t spin_lock_t;
+
+extern spin_lock_t _sw_spin_locks[NUM_SPIN_LOCKS];
+```
+
+每一把软件自旋锁使用 SRAM 中的一个字节保存锁状态。
+
+```c
+#define SW_SPIN_LOCK_INSTANCE(lock_num) \
+    (&_sw_spin_locks[lock_num])
+```
+
+因此，同一个 SDK 接口在不同芯片上返回的地址含义不同。
+
+| 芯片 | spin_lock_instance(9) 返回值 |
+|---|---|
+| RP2040 | SIO 硬件寄存器地址 0xD0000124 |
+| RP2350 | SRAM 中的变量地址 &_sw_spin_locks[9] |
+
+### 4.7.3 获取软件自旋锁
+
+源码：
+
+[Pico SDK spin_lock. h 第 112～131 行](https://github.com/raspberrypi/pico-sdk/blob/2.1.1/src/rp2_common/hardware_sync_spin_lock/include/hardware/sync/spin_lock.h#L112-L131)
+
+RP2350 Cortex-M33 的软件自旋锁获取过程，简化后的汇编如下。
 
 ```asm
 1:
-    LDAEXB R1, [R2]
-    MOVS   R0, #1
-    CMP    R1, #0
-    BNE    1b
+    LDAEXB R1, [R2]      ; 独占读取 + Acquire
+    MOVS   R0, #1        ; 准备将锁设置为1
+    CMP    R1, #0        ; 检查锁是否空闲
+    BNE    1b            ; 已占用，重新读取
 
-    STREXB R1, R0, [R2]
-    CMP    R1, #0
-    BNE    1b
+    STREXB R1, R0, [R2]  ; 尝试独占写入
+    CMP    R1, #0        ; 检查抢锁是否成功
+    BNE    1b            ; 抢锁失败，重新尝试
 
-    DMB
+    DMB                  ; SDK额外的获取屏障
 ```
 
-这里有两次失败判断。
+其中 `1b` 表示向前面已经出现的代码位置查找最近的 `1:` 标签，即 backward 跳转。
 
-| 指令 | 判断内容 | 失败原因 |
+| 指令 | 作用 | 对应机制 |
 |---|---|---|
-| 第一次 CMP + BNE | 锁变量是否为 0 | 其他 CPU 已经占用锁 |
-| 第二次 CMP + BNE | STREXB 是否成功 | 抢锁过程中发生竞争或独占标记失效 |
+| LDAEXB | 独占读取锁变量 | 原子性基础 + Acquire |
+| MOVS | 准备写入 1 | 锁状态管理 |
+| CMP + BNE | 判断锁是否空闲 | 自旋等待 |
+| STREXB | 尝试独占写入 | 原子抢锁 |
+| CMP + BNE | 判断写入是否成功 | 冲突重试 |
+| DMB | 约束后续内存访问 | Acquire 屏障 |
 
-LDAEXB 是带 Acquire 语义的字节独占读取指令。
+LDAEXB 本身已经具备 Acquire 语义。
 
-## 4.8 与硬件自旋锁的区别
+Pico SDK 2.1.1 在独占写入成功之后，又调用了统一的获取屏障接口。
 
-| 对比项目 | SIO 硬件自旋锁 | LDREX/STREX |
+```c
+__mem_fence_acquire();
+```
+
+其内部实现如下。
+
+```c
+static void __mem_fence_acquire(void)
+{
+    __dmb();
+}
+```
+
+源码：
+
+[Pico SDK sync. h 第 173～181 行](https://github.com/raspberrypi/pico-sdk/blob/2.1.1/src/rp2_common/hardware_sync/include/hardware/sync.h#L173-L181)
+
+从获取锁所需的 Acquire 排序保证来看，LDAEXB 和后续 DMB 存在功能上的重叠。
+
+### 4.7.4 释放软件自旋锁
+
+源码：
+
+[Pico SDK spin_lock. h 第 197～206 行](https://github.com/raspberrypi/pico-sdk/blob/2.1.1/src/rp2_common/hardware_sync_spin_lock/include/hardware/sync/spin_lock.h#L197-L206)
+
+简化后的汇编如下。
+
+```asm
+MOVS R0, #0
+STLB R0, [R2]
+```
+
+STLB 是带有 Release 语义的字节写入指令。
+
+| 字段 | 英文 | 含义 |
 |---|---|---|
-| 竞争检测时机 | 获取锁时 | 尝试独占写入时 |
-| 是否需要专用锁寄存器 | 需要 | 不需要 |
-| 能否直接操作共享变量 | 需要锁保护 | 可以 |
-| 两个 CPU 能否同时读到锁空闲 | 否 | 可以 |
-| 冲突处理 | 等待获取锁 | 重试读改写 |
-| 原子性来源 | 硬件锁仲裁 | 独占访问监视器 |
+| ST | Store | 写入 |
+| L | Release | 释放语义 |
+| B | Byte | 字节操作 |
 
-跨核使用 LDREX/STREX 还要求共享内存系统支持对应的全局独占访问机制。
+该指令完成以下两个功能。
+
+1. 将锁变量设置为 0。
+2. 保证临界区内之前的内存访问排在锁释放操作之前。
+
+因此，这里的解锁代码无需额外增加 DMB 来实现 Release 排序。
+
+### 4.7.5 为什么释放锁不需要 STREXB
+
+获取锁时，可能有多个 CPU 同时竞争一把锁。
+
+因此需要原子地完成锁状态检查和占用。
+
+释放锁时，按照正确的锁协议，只有当前持有锁的 CPU 才有权释放锁。
+
+因此可以直接使用具有 Release 语义的写入指令。
+
+| 对比项目 | 获取锁 | 释放锁 |
+|---|---|---|
+| 是否存在多个合法竞争者 | 是 | 否 |
+| 是否需要原子读改写 | 是 | 通常不需要 |
+| 是否需要原子写入 | 是 | 是 |
+| 内存顺序要求 | Acquire | Release |
+| Cortex-M33 指令 | LDAEXB + STREXB | STLB |
+
+### 4.7.6 为什么 Pico SDK 还需要关闭中断
+
+Pico SDK 的加锁接口还包含本核中断保护。
+
+源码：
+
+- [spin_lock_blocking ()](https://github.com/raspberrypi/pico-sdk/blob/2.1.1/src/rp2_common/hardware_sync_spin_lock/include/hardware/sync/spin_lock.h#L301-L305)
+- [spin_unlock ()](https://github.com/raspberrypi/pico-sdk/blob/2.1.1/src/rp2_common/hardware_sync_spin_lock/include/hardware/sync/spin_lock.h#L332-L335)
+
+```c
+uint32_t spin_lock_blocking(spin_lock_t *lock)
+{
+    uint32_t save = save_and_disable_interrupts();
+
+    spin_lock_unsafe_blocking(lock);
+
+    return save;
+}
+```
+
+```c
+void spin_unlock(spin_lock_t *lock,
+                 uint32_t saved_irq)
+{
+    spin_unlock_unsafe(lock);
+
+    restore_interrupts_from_disabled(saved_irq);
+}
+```
+
+如果不关闭本核中断，可能出现以下死锁场景。
+
+| 时刻 | 主程序 | 中断程序 | 锁状态 |
+|---|---|---|---|
+| T1 | 获得锁 | | 已占用 |
+| T2 | 进入临界区 | | 已占用 |
+| T3 | 被中断 | 进入 ISR | 已占用 |
+| T4 | 无法继续执行 | 申请同一把锁 | 已占用 |
+| T5 | 无法释放锁 | 循环等待 | 已占用 |
+| T6 | 🔴 死锁 | 🔴 死锁 | 已占用 |
+
+因此，当主程序和本核中断可能获取同一把锁时，需要采用正确的中断保护策略。
+
+### 4.7.7 Pico SDK 完整的软件自旋锁执行流程
+
+```mermaid
+flowchart TD
+    A["保存 PRIMASK"] --> B["关闭本核可屏蔽中断"]
+    B --> C["LDAEXB 独占读取"]
+    C --> D{"锁是否空闲"}
+    D -->|否| C
+    D -->|是| E["STREXB 尝试抢锁"]
+    E --> F{"抢锁是否成功"}
+    F -->|否| C
+    F -->|是| G["DMB 获取屏障"]
+    G --> H["执行临界区代码"]
+    H --> I["STLB 释放锁"]
+    I --> J["恢复 PRIMASK"]
+
+    style B fill:#fee2e2,color:#111
+    style C fill:#dbeafe,color:#111
+    style E fill:#ede9fe,color:#111
+    style G fill:#fef3c7,color:#111
+    style H fill:#dcfce7,color:#111
+    style I fill:#fef3c7,color:#111
+    style J fill:#fee2e2,color:#111
+```
+
+各个硬件机制分别承担不同的职责。
+
+| 机制 | 作用 |
+|---|---|
+| PRIMASK | 防止本核可屏蔽中断抢占并产生死锁 |
+| LDAEXB | 读取锁变量、建立独占标记、提供 Acquire 语义 |
+| STREXB | 原子抢锁 |
+| CMP + BNE | 实现自旋等待及失败重试 |
+| DMB | 提供额外的获取排序保证 |
+| STLB | 释放锁并提供 Release 语义 |
+| SRAM | 存储锁变量和共享数据 |
 
 ---
+
+## 4.8 硬件自旋锁与软件自旋锁对比
+
+### 4.8.1 底层实现方式对比
+
+| 对比项目 | 硬件自旋锁 | 软件自旋锁 |
+|---|---|---|
+| 典型芯片 | RP2040 | RP2350（SDK 默认配置） |
+| CPU 内核 | Cortex-M0+ | Cortex-M33 |
+| 锁存储位置 | SIO 专用寄存器 | SRAM 普通变量 |
+| 锁状态管理 | SIO 硬件 | 软件 |
+| 原子性保证 | 硬件锁仲裁 | 独占访问监视器 |
+| 获取锁指令 | LDR 访问专用寄存器 | LDAEXB + STREXB |
+| 释放锁指令 | STR 写入专用寄存器 | STLB |
+| Acquire 语义 | 获取锁后 DMB | LDAEXB，SDK 另加 DMB |
+| Release 语义 | 释放锁前 DMB | STLB |
+| 自旋等待 | 软件循环 | 软件循环 |
+| 是否需要专用锁寄存器 | 需要 | 不需要 |
+| 锁数量 | 受硬件寄存器数量限制 | 原理上可通过内存分配扩展 |
+| 是否需要硬件支持 | 需要 | 需要 |
+
+### 4.8.2 同一个 SDK 接口的不同实现
+
+```mermaid
+flowchart TD
+    A["spin_lock_blocking()"] --> B["保存并关闭本核中断"]
+    B --> C{"目标芯片及 SDK 配置"}
+
+    C -->|RP2040| D["SIO 硬件自旋锁"]
+    C -->|RP2350 Cortex-M33| E["SRAM 软件自旋锁"]
+
+    D --> F["LDR 读取硬件锁寄存器"]
+    F --> G["SIO 硬件仲裁"]
+
+    E --> H["LDAEXB + STREXB"]
+    H --> I["独占监视器判断冲突"]
+
+    G --> J["DMB 获取屏障"]
+    I --> J
+
+    J --> K["进入临界区"]
+
+    K --> L{"释放锁"}
+
+    L -->|RP2040| M["DMB + STR"]
+    L -->|RP2350| N["STLB"]
+
+    M --> O["恢复本核中断状态"]
+    N --> O
+
+    style D fill:#dbeafe,color:#111
+    style E fill:#ede9fe,color:#111
+    style G fill:#fef3c7,color:#111
+    style I fill:#fef3c7,color:#111
+    style J fill:#dcfce7,color:#111
+    style K fill:#dcfce7,color:#111
+```
+
+### 4.8.3 硬件自旋锁和软件自旋锁的共同点
+
+无论采用硬件自旋锁还是软件自旋锁，都需要考虑以下问题。
+
+| 问题 | 硬件自旋锁 | 软件自旋锁 |
+|---|---|---|
+| 保证抢锁原子性 | ✅ | ✅ |
+| 保证 Acquire 语义 | ✅ | ✅ |
+| 保证 Release 语义 | ✅ | ✅ |
+| 防止编译器错误重排 | ✅ | ✅ |
+| 考虑中断抢占导致的死锁 | ✅ | ✅ |
+| 控制临界区执行时间 | ✅ | ✅ |
+| 所有访问者遵守相同锁协议 | ✅ | ✅ |
+
+软件自旋锁中的“软件”表示锁变量及锁状态管理由软件实现，底层仍然依赖硬件提供必要的原子访问能力和内存顺序保证。
+
+---
+
+## 4.9 原子操作与软件自旋锁的关系
+
+原子操作是实现软件自旋锁的基础，软件自旋锁是原子操作的一种应用。
+
+需要区分直接使用原子操作和使用自旋锁保护临界区这两种场景。
+
+### 4.9.1 直接使用原子操作
+
+```asm
+retry:
+    LDREX R0, [R1]
+    ADDS  R0, #1
+    STREX R2, R0, [R1]
+    CMP   R2, #0
+    BNE   retry
+```
+
+这里独占监视器直接监控共享变量 count。
+
+适用于：
+
+- 原子计数器。
+- 原子加减操作。
+- 原子位操作。
+- 原子比较交换。
+
+如果仅要求独立计数器的原子性，通常不需要额外的 Acquire/Release 语义。
+
+### 4.9.2 使用软件自旋锁保护临界区
+
+```c
+获取自旋锁();
+
+data_a++;
+data_b = data_a * 2;
+data_c = data_a + data_b;
+
+释放自旋锁();
+```
+
+这里独占监视器用于保护锁变量的抢占过程。
+
+临界区内多个共享变量的互斥访问，通过所有执行者遵守同一个锁协议来保证。
+
+```mermaid
+flowchart TD
+    A["独占访问机制"]
+
+    A --> B["直接实现原子操作"]
+    A --> C["实现软件自旋锁"]
+
+    B --> D["监控实际共享变量"]
+    D --> E["原子更新 count"]
+
+    C --> F["监控锁变量 lock"]
+    F --> G["成功获取锁"]
+    G --> H["保护整个临界区"]
+
+    H --> I["共享变量 A"]
+    H --> J["共享变量 B"]
+    H --> K["共享变量 C"]
+
+    style A fill:#dbeafe,color:#111
+    style B fill:#dcfce7,color:#111
+    style C fill:#fef3c7,color:#111
+    style H fill:#ede9fe,color:#111
+```
+
+### 4.9.3 两种方式对比
+
+| 对比项目 | 直接原子操作 | 软件自旋锁 |
+|---|---|---|
+| 独占监控对象 | 实际共享变量 | 锁变量 |
+| 保护范围 | 单次原子操作 | 整个临界区 |
+| 是否需要单独的锁变量 | 通常不需要 | 需要 |
+| 是否适合保护多个变量 | 通常不适合 | 适合 |
+| 是否必须具备 Acquire/Release 语义 | 取决于业务需求 | 需要 |
+| 竞争失败后的处理 | 重新计算并尝试写入 | 等待锁释放并重新抢锁 |
+| 是否存在持锁等待问题 | 没有显式持锁过程 | 存在 |
+| 典型应用 | 计数器、状态更新 | 结构体、链表、共享资源 |
 
 # 五、第四类：通过专用原子读改写指令保证原子性
 
