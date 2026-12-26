@@ -14,6 +14,7 @@ title: 首页
 ### 应用笔记
 
 - [TMF 8821 dToF 传感器应用笔记](./%E5%BA%94%E7%94%A8%E7%AC%94%E8%AE%B0/TMF%208821%20dToF%20%E4%BC%A0%E6%84%9F%E5%99%A8%E5%BA%94%E7%94%A8%E7%AC%94%E8%AE%B0.md)
+- [Linux 4G／5G 模块调试](./%E5%BA%94%E7%94%A8%E7%AC%94%E8%AE%B0/Linux%204G%EF%BC%8F5G%20%E6%A8%A1%E5%9D%97%E8%B0%83%E8%AF%95.md)
 
 ### CPU
 
@@ -28,3 +29,8 @@ title: 首页
 ### BSP
 
 - [Linux 平台通用 USB 2.0 or 3.0 Bring-up](./BSP/Linux%20%E5%B9%B3%E5%8F%B0%E9%80%9A%E7%94%A8%20USB%202.0%20or%203.0%20Bring-up.md)
+- [Jetson NX 引脚复用与设备树配置示例](./BSP/Jetson%20NX%20%E5%BC%95%E8%84%9A%E5%A4%8D%E7%94%A8%E4%B8%8E%E8%AE%BE%E5%A4%87%E6%A0%91%E9%85%8D%E7%BD%AE%E7%A4%BA%E4%BE%8B.md)
+
+### 运维
+
+- [SSH 反向隧道（反向端口转发）与远程设备调试](./%E8%BF%90%E7%BB%B4/SSH%20%E5%8F%8D%E5%90%91%E9%9A%A7%E9%81%93%EF%BC%88%E5%8F%8D%E5%90%91%E7%AB%AF%E5%8F%A3%E8%BD%AC%E5%8F%91%EF%BC%89%E4%B8%8E%E8%BF%9C%E7%A8%8B%E8%AE%BE%E5%A4%87%E8%B0%83%E8%AF%95.md)
